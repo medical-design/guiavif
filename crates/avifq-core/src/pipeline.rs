@@ -2,12 +2,31 @@
 //!
 //! 1. 元画像(PNG/JPEG)を読み込む
 //! 2. (有効時)WebP lossless をライブラリ(libwebp)で生成しサイズ比較の対抗馬にする
-//! 3. avifenc の品質値 q を二分探索し、SSIMULACRA2 スコアが目標以上になる最小の q を求める
+//! 3. avifenc の品質値 q を多分割探索し、SSIMULACRA2 スコアが目標以上になる最小の q を求める
 //! 4. AVIF と WebP lossless の小さい方を入力と同じ場所に書き出す
 //!
-//! 旧バージョン(C++)は q=68 起点のステップ探索だったが、単純な二分探索
-//! (最大 7 回の試行)に置き換え、目標を満たした試行結果のファイルを保持する
-//! ことで最終的な再エンコードも不要にした。
+//! # 品質探索アルゴリズム(多分割探索)
+//!
+//! 「score(q) は q に対して単調増加」とみなし、目標を満たす最小の q を区間縮小で探す。
+//! 未確定区間 (fail_max, pass_min) に k 点を等間隔に置き、各点の
+//! エンコード → デコード → スコア計算を **並列に** 実行する(1 波)。
+//! 波の結果で区間は 1/(k+1) に縮む。k=1 は従来の二分探索と同一(逐次 7 回)、
+//! k=4 なら 3 波で完了する。
+//!
+//! 並列化の根拠(実測 24 論理コア環境):
+//! - aom のエンコードは 1MP 程度の静止画では 12 スレッドで飽和する
+//!   (0.53MP: -j 6 → 1.49 秒 / -j 24 → 1.46 秒)。少コア × k 本の同時実行は
+//!   単発実行とほぼ同じ壁時計時間で k 点を測れる
+//! - 大きい画像(2MP+)ではエンコードがスレッド数に応じて伸びるため
+//!   利得は縮むが、スコア計算とエンコードが自然に重なる分の利得は残る
+//! - スコア計算を波後にまとめて遅延実行する案は、エンコードとの重なりを
+//!   失いかえって遅くなることが実測で判明したため採用していない
+//!
+//! 総エンコード回数は増える(k=4 で 7 → 約 11 回)トレードオフがあり、
+//! k はスレッド予算(コア数 ÷ ファイル並列数)から自動決定される。
+//!
+//! 旧バージョン(C++)は q=68 起点のステップ探索・毎回全コアで逐次実行だった。
+//! 目標を満たした試行結果のファイルは保持され、最終的な再エンコードも不要。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -59,6 +78,11 @@ pub struct Options {
     pub yuv: YuvMode,
     /// avifenc の -s(0-10、小さいほど高圧縮・低速)
     pub speed: u8,
+    /// avifenc の -j(None = all)。ファイル並列時はコア数を分け合う
+    pub encoder_threads: Option<u32>,
+    /// 品質探索の同時プローブ数(None = スレッド予算から自動決定)。
+    /// 1 で従来の逐次二分探索。増やすと壁時計時間は縮むが総 CPU 仕事量は増える
+    pub search_parallel: Option<usize>,
 }
 
 impl Default for Options {
@@ -68,8 +92,35 @@ impl Default for Options {
             webp_compare: true,
             yuv: YuvMode::Auto,
             speed: 3,
+            encoder_threads: None,
+            search_parallel: None,
         }
     }
+}
+
+/// 品質探索の同時プローブ数の自動決定。
+///
+/// 1 プローブ(avifenc + デコード + スコア計算)におよそ 6 スレッドを
+/// 確保できる範囲で並列化する。予算 6 未満なら逐次二分探索に落ちる。
+/// 上限 4 は「区間 101 を 3 波で狭められる」点と総仕事量増のバランス。
+fn auto_search_parallel(thread_budget: u32) -> usize {
+    (thread_budget / 6).clamp(1, 4) as usize
+}
+
+/// ファイル並列数の自動決定。
+///
+/// 1 ファイルの変換でも avifenc(-j)や SSIMULACRA2(rayon)が内部で
+/// マルチスレッド動作するため、ファイル並列はコア数の 1/4 程度に抑え、
+/// メモリ使用量(画像 1 枚ごとに f32 フレームを保持)も考慮して上限 8 とする。
+pub fn auto_jobs() -> usize {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    (cores / 4).clamp(1, 8)
+}
+
+/// ファイル並列数 `jobs` に応じた avifenc 1 プロセスあたりのスレッド数
+pub fn encoder_threads_for(jobs: usize) -> u32 {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    (cores / jobs.max(1)).max(1) as u32
 }
 
 /// 最終的に採用したフォーマット
@@ -180,74 +231,126 @@ pub fn process_file(
         YuvMode::Y444 => "444",
     };
 
-    let probe_avif = temp_path("probe.avif");
-    let probe_png = temp_path("probe.png");
     let best_avif = temp_path("best.avif");
 
-    // q を 1 回試す: AVIF エンコード → デコード → スコア計算
-    let evaluate = |q: u8| -> Result<(f64, u64), PipelineError> {
+    // スレッド予算(ファイル並列時は呼び出し側で分配済みの値が入る)
+    let budget = opts.encoder_threads.unwrap_or_else(|| {
+        std::thread::available_parallelism().map_or(4, |n| n.get()) as u32
+    });
+    // 探索の同時プローブ数と、1 プローブあたりの avifenc スレッド数
+    let probes = opts
+        .search_parallel
+        .unwrap_or_else(|| auto_search_parallel(budget))
+        .max(1);
+    let per_probe_threads = (budget / probes as u32).max(1).to_string();
+    let speed_str = opts.speed.to_string();
+
+    if probes > 1 {
+        log(&format!(
+            "品質探索: {probes} 点同時プローブ(avifenc 各 {per_probe_threads} スレッド)"
+        ));
+    }
+
+    // 1 プローブ = エンコード → デコード → スコア計算まで一括。
+    // スコア計算をプローブスレッド内で行うことで、他プローブのエンコードと
+    // 自然に重なり(パイプライン効果)、波バリアによる待ちを最小化する
+    let evaluate = |q: u8| -> Result<(f64, u64, TempFile), PipelineError> {
+        let avif = temp_path(&format!("q{q}.avif"));
+        let png = temp_path(&format!("q{q}.png"));
+        let q_str = q.to_string();
         run(
             &tools.avifenc,
             [
                 "-j".as_ref(),
-                "all".as_ref(),
+                per_probe_threads.as_ref(),
                 "-s".as_ref(),
-                opts.speed.to_string().as_ref(),
+                speed_str.as_ref(),
                 "-q".as_ref(),
-                q.to_string().as_ref(),
+                q_str.as_ref(),
                 "-y".as_ref(),
                 yuv.as_ref(),
                 input.as_os_str(),
-                probe_avif.0.as_os_str(),
+                avif.0.as_os_str(),
             ],
         )?;
-        let size = fs::metadata(&probe_avif.0)?.len();
+        let size = fs::metadata(&avif.0)?.len();
 
-        let _ = fs::remove_file(&probe_png.0);
-        run(
-            &tools.avifdec,
-            [probe_avif.0.as_os_str(), probe_png.0.as_os_str()],
-        )?;
-        let decoded = image::open(&probe_png.0)?;
+        run(&tools.avifdec, [avif.0.as_os_str(), png.0.as_os_str()])?;
+        let decoded = image::open(&png.0)?;
         let score = ssimulacra2_score(&src_frame, &RgbFrame::from_image(&decoded))?;
-
-        log(&format!("q={q:<3} -> スコア {score:6.2} ({} KB)", kib(size)));
-        Ok((score, size))
+        Ok((score, size, avif))
     };
 
-    // 二分探索: score(q) は q に対して単調増加とみなし、目標を満たす最小の q を求める
+    // 多分割探索(モジュール先頭のコメントを参照)。probes=1 なら二分探索と同一
     let mut trials: Vec<Trial> = Vec::new();
+    let mut fail_max: i32 = -1; // 目標未達が確定した最大の q
+    let mut pass_min: i32 = 101; // 目標達成が確定した最小の q
     let mut best: Option<(u8, f64, u64)> = None;
-    let mut last: (u8, f64, u64) = (0, 0.0, 0);
-    let (mut lo, mut hi) = (0i32, 100i32);
-    while lo <= hi {
-        let mid = ((lo + hi) / 2) as u8;
-        let (score, size) = evaluate(mid)?;
-        trials.push(Trial { quality: mid, score, size });
-        last = (mid, score, size);
-        if score >= opts.target_score {
-            // 目標を満たした試行のファイルを保持 → 最後の再エンコードが不要になる
-            fs::copy(&probe_avif.0, &best_avif.0)?;
-            best = Some((mid, score, size));
-            hi = mid as i32 - 1;
+    let mut fallback100: Option<(f64, u64, TempFile)> = None; // 全滅時に採用する q=100
+
+    while pass_min - fail_max > 1 {
+        let gap = pass_min - fail_max;
+        let n = probes.min((gap - 1) as usize);
+        // 開区間 (fail_max, pass_min) に n 点を等間隔配置(昇順)
+        let points: Vec<u8> = (1..=n as i32)
+            .map(|i| (fail_max + gap * i / (n as i32 + 1)) as u8)
+            .collect();
+
+        let mut results: Vec<(u8, Result<(f64, u64, TempFile), PipelineError>)> = if n == 1 {
+            vec![(points[0], evaluate(points[0]))]
         } else {
-            lo = mid as i32 + 1;
+            log(&format!("プローブ: q={points:?} を並列評価"));
+            let evaluate = &evaluate;
+            std::thread::scope(|s| {
+                let handles: Vec<_> = points
+                    .iter()
+                    .map(|&q| s.spawn(move || (q, evaluate(q))))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("探索プローブのスレッドが panic しました"))
+                    .collect()
+            })
+        };
+        results.sort_by_key(|(q, _)| *q);
+
+        for (q, res) in results {
+            let (score, size, tmp) = res?;
+            log(&format!("q={q:<3} -> スコア {score:6.2} ({} KB)", kib(size)));
+            trials.push(Trial { quality: q, score, size });
+
+            if score >= opts.target_score {
+                pass_min = pass_min.min(q as i32);
+                if best.is_none_or(|(bq, _, _)| q < bq) {
+                    // 最小の合格 q の成果物を保持 → 最後の再エンコードが不要になる
+                    fs::rename(&tmp.0, &best_avif.0)?;
+                    best = Some((q, score, size));
+                }
+            } else {
+                fail_max = fail_max.max(q as i32);
+                if q == 100 {
+                    fallback100 = Some((score, size, tmp));
+                }
+            }
         }
     }
 
-    // 全滅時(q=100 でも目標未達)は最後の試行 = q=100 をベストエフォート採用。
-    // 二分探索の性質上、全滅した場合の最終試行は必ず q=100 になる。
+    // 全滅時(q=100 でも目標未達)は q=100 をベストエフォート採用。
+    // 探索の性質上、全滅した場合は必ず q=100 が評価されている
     let target_met = best.is_some();
-    let ((quality, score, avif_size), avif_path) = match best {
-        Some(b) => (b, &best_avif.0),
+    let (quality, score, avif_size) = match best {
+        Some(b) => b,
         None => {
             log(&format!(
                 "q=100 でも目標 {:.1} に届きませんでした(q=100 を採用)",
                 opts.target_score
             ));
-            (last, &probe_avif.0)
+            let (s, sz, tmp) = fallback100.expect("q=100 は評価済みのはず");
+            fs::rename(&tmp.0, &best_avif.0)?;
+            (100u8, s, sz)
         }
     };
+    let avif_path = &best_avif.0;
 
     // AVIF vs WebP lossless: 小さい方を採用
     let webp_size = webp_data.as_ref().map(|d| d.len() as u64);

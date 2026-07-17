@@ -6,9 +6,9 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 
 use avifq_core::pipeline::{self, Options, YuvMode};
@@ -101,6 +101,9 @@ struct Settings {
     target_score: f64,
     webp_compare: bool,
     always_on_top: bool,
+    /// 同時に処理するファイル数(過去の設定に無い場合は自動値)
+    #[serde(default = "pipeline::auto_jobs")]
+    parallel_jobs: usize,
 }
 
 impl Default for Settings {
@@ -109,6 +112,7 @@ impl Default for Settings {
             target_score: 85.0,
             webp_compare: true,
             always_on_top: false,
+            parallel_jobs: pipeline::auto_jobs(),
         }
     }
 }
@@ -117,6 +121,24 @@ impl Default for Settings {
 struct Job {
     path: PathBuf,
     options: Options,
+    /// 並列時のログ用プレフィックス(ファイル名)
+    label: Option<String>,
+}
+
+/// ジョブキュー + 稼働中ワーカー数(1 つのロックで一貫管理し競合を防ぐ)
+#[derive(Default)]
+struct QueueState {
+    jobs: VecDeque<Job>,
+    active_workers: usize,
+}
+
+/// ワーカーが必要とする共有物一式
+struct WorkerCtx {
+    queue: Mutex<QueueState>,
+    logs: Arc<Mutex<Vec<String>>>,
+    pending: Arc<AtomicUsize>,
+    tools: Tools,
+    egui_ctx: egui::Context,
 }
 
 struct App {
@@ -124,9 +146,46 @@ struct App {
     logs: Arc<Mutex<Vec<String>>>,
     /// キュー内 + 処理中のファイル数(0 なら待機中)
     pending: Arc<AtomicUsize>,
-    job_tx: Sender<Job>,
-    tools: Result<Tools, String>,
+    /// ツール解決に成功した場合のみ Some(失敗時はログに理由を表示済み)
+    worker_ctx: Option<Arc<WorkerCtx>>,
     applied_on_top: Option<bool>,
+}
+
+/// ワーカースレッド本体: キューが空になるまでジョブを取り続け、空になったら退出
+fn worker_loop(ctx: Arc<WorkerCtx>) {
+    loop {
+        let job = {
+            let mut st = ctx.queue.lock().unwrap();
+            match st.jobs.pop_front() {
+                Some(j) => j,
+                None => {
+                    st.active_workers -= 1;
+                    return;
+                }
+            }
+        };
+
+        let log = |msg: &str| {
+            let mut lines = ctx.logs.lock().unwrap();
+            let line = match &job.label {
+                Some(l) => format!("[{l}] {msg}"),
+                None => msg.to_owned(),
+            };
+            lines.push(line);
+            let len = lines.len();
+            if len > MAX_LOG_LINES {
+                lines.drain(0..len - MAX_LOG_LINES);
+            }
+            ctx.egui_ctx.request_repaint();
+        };
+
+        if let Err(e) = pipeline::process_file(&job.path, &ctx.tools, &job.options, &log) {
+            log(&format!("エラー ({}): {e}", job.path.display()));
+        }
+
+        ctx.pending.fetch_sub(1, Ordering::Relaxed);
+        ctx.egui_ctx.request_repaint();
+    }
 }
 
 impl App {
@@ -159,66 +218,62 @@ impl App {
             }
         }
 
-        // ワーカースレッド: ジョブを 1 件ずつ直列処理(旧版の無制限並列を廃止)
-        let (job_tx, job_rx) = channel::<Job>();
-        {
-            let logs = Arc::clone(&logs);
-            let pending = Arc::clone(&pending);
-            let tools = tools.clone();
-            let ctx = cc.egui_ctx.clone();
-            std::thread::spawn(move || {
-                for job in job_rx {
-                    if let Ok(tools) = &tools {
-                        let log = |msg: &str| {
-                            let mut lines = logs.lock().unwrap();
-                            lines.push(msg.to_owned());
-                            let len = lines.len();
-                            if len > MAX_LOG_LINES {
-                                lines.drain(0..len - MAX_LOG_LINES);
-                            }
-                            ctx.request_repaint();
-                        };
-                        if let Err(e) = pipeline::process_file(&job.path, tools, &job.options, &log)
-                        {
-                            log(&format!("エラー ({}): {e}", job.path.display()));
-                        }
-                    }
-                    pending.fetch_sub(1, Ordering::Relaxed);
-                    ctx.request_repaint();
-                }
-            });
-        }
+        // ワーカー用の共有コンテキスト(ワーカー自体はジョブ投入時に必要数だけ起動)
+        let worker_ctx = tools.as_ref().ok().map(|t| {
+            Arc::new(WorkerCtx {
+                queue: Mutex::new(QueueState::default()),
+                logs: Arc::clone(&logs),
+                pending: Arc::clone(&pending),
+                tools: t.clone(),
+                egui_ctx: cc.egui_ctx.clone(),
+            })
+        });
 
         Self {
             settings,
             logs,
             pending,
-            job_tx,
-            tools,
+            worker_ctx,
             applied_on_top: None,
         }
     }
 
-    fn current_options(&self) -> Options {
+    fn current_options(&self, jobs: usize) -> Options {
         Options {
             target_score: self.settings.target_score,
             webp_compare: self.settings.webp_compare,
             yuv: YuvMode::Auto,
+            // 並列時は avifenc のスレッド数をコア数 ÷ 並列数に配分
+            encoder_threads: (jobs > 1).then(|| pipeline::encoder_threads_for(jobs)),
             ..Options::default()
         }
     }
 
     fn enqueue(&self, paths: impl IntoIterator<Item = PathBuf>) {
-        if self.tools.is_err() {
+        let Some(ctx) = &self.worker_ctx else {
             return;
-        }
-        let options = self.current_options();
+        };
+        let target_workers = self.settings.parallel_jobs.max(1);
+        let options = self.current_options(target_workers);
+
+        let mut st = ctx.queue.lock().unwrap();
         for path in paths {
+            let label =
+                (target_workers > 1).then(|| path.file_name().map(|n| n.to_string_lossy().into_owned())).flatten();
             self.pending.fetch_add(1, Ordering::Relaxed);
-            let _ = self.job_tx.send(Job {
+            st.jobs.push_back(Job {
                 path,
                 options: options.clone(),
+                label,
             });
+        }
+
+        // 不足分のワーカーを起動(ロック保持中に active を増やすため取り残しが起きない)
+        let wanted = target_workers.min(st.active_workers + st.jobs.len());
+        while st.active_workers < wanted {
+            st.active_workers += 1;
+            let ctx = Arc::clone(ctx);
+            std::thread::spawn(move || worker_loop(ctx));
         }
     }
 }
@@ -265,6 +320,14 @@ impl eframe::App for App {
                     egui::Slider::new(&mut self.settings.target_score, 50.0..=100.0)
                         .fixed_decimals(1),
                 );
+            });
+            ui.horizontal(|ui| {
+                ui.label("同時処理数");
+                ui.add(egui::Slider::new(&mut self.settings.parallel_jobs, 1..=16));
+                if busy > 0 {
+                    // 処理中の変更は次回投入分から反映される旨を示す
+                    ui.label("(次のドロップから反映)");
+                }
             });
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.settings.webp_compare, "WebP lossless と比較");

@@ -4,10 +4,14 @@
 //! JSON Lines(1 ファイル 1 行)として標準出力へ書き出す。進捗ログは
 //! 標準エラーに出すため、JSON とログが混ざることはない。
 //!
+//! 複数ファイルは `--jobs` に応じてファイル単位で並列処理される。
+//! 並列時は avifenc のスレッド数(-j)をコア数 ÷ 並列数に配分する。
+//!
 //! 終了コード: 0 = 全ファイル成功 / 1 = エラーあり / 2 = 目標スコア未達あり
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use avifq_core::pipeline::{self, Options, YuvMode};
 use avifq_core::tools::Tools;
@@ -57,6 +61,15 @@ struct Args {
     #[arg(long, default_value_t = 3)]
     speed: u8,
 
+    /// 同時に処理するファイル数(0 = 自動: コア数の 1/4、最大 8)
+    #[arg(short, long, default_value_t = 0)]
+    jobs: usize,
+
+    /// 品質探索の同時プローブ数(0 = 自動)。1 で逐次二分探索。
+    /// 増やすと 1 ファイルの変換が速くなるが総 CPU 仕事量は増える
+    #[arg(long, default_value_t = 0)]
+    search_jobs: usize,
+
     /// 結果を JSON Lines で標準出力へ(AI・スクリプト向け)
     #[arg(long)]
     json: bool,
@@ -77,36 +90,52 @@ fn main() -> ExitCode {
         }
     };
 
+    // 並列数の決定: 指定 0 は自動。ファイル数より多くは意味がない
+    let jobs = if args.jobs == 0 {
+        pipeline::auto_jobs()
+    } else {
+        args.jobs
+    }
+    .min(args.inputs.len().max(1));
+
     let opts = Options {
         target_score: args.target,
         webp_compare: !args.no_webp,
         yuv: args.yuv.into(),
         speed: args.speed,
+        // 並列時はコア数を分け合う。単独実行なら avifenc に全コアを渡す
+        encoder_threads: (jobs > 1).then(|| pipeline::encoder_threads_for(jobs)),
+        search_parallel: (args.search_jobs > 0).then_some(args.search_jobs),
     };
 
-    let quiet = args.quiet;
-    let log = move |msg: &str| {
-        if !quiet {
-            eprintln!("{msg}");
-        }
-    };
+    let had_error = AtomicBool::new(false);
+    let target_missed = AtomicBool::new(false);
 
-    let mut had_error = false;
-    let mut target_missed = false;
-
-    for input in &args.inputs {
+    // 1 ファイル分の処理。並列時はログに [ファイル名] プレフィックスを付ける
+    let handle_one = |input: &PathBuf| {
+        let prefix = (jobs > 1)
+            .then(|| Path::new(input).file_name().map(|n| n.to_string_lossy().into_owned()))
+            .flatten();
+        let log = |msg: &str| {
+            if !args.quiet {
+                match &prefix {
+                    Some(p) => eprintln!("[{p}] {msg}"),
+                    None => eprintln!("{msg}"),
+                }
+            }
+        };
         match pipeline::process_file(input, &tools, &opts, &log) {
             Ok(report) => {
                 if !report.target_met {
-                    target_missed = true;
+                    target_missed.store(true, Ordering::Relaxed);
                 }
                 if args.json {
-                    // JSON Lines: 1 ファイル 1 行。パース失敗はバグなので unwrap でよい。
+                    // JSON Lines: 1 ファイル 1 行。println! は行単位でアトミック
                     println!("{}", serde_json::to_string(&report).unwrap());
                 }
             }
             Err(e) => {
-                had_error = true;
+                had_error.store(true, Ordering::Relaxed);
                 eprintln!("エラー ({}): {e}", input.display());
                 if args.json {
                     println!(
@@ -119,11 +148,29 @@ fn main() -> ExitCode {
                 }
             }
         }
+    };
+
+    if jobs <= 1 {
+        args.inputs.iter().for_each(handle_one);
+    } else {
+        // ワークスチール式の簡易プール: 各ワーカーが次のインデックスを取り合う
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..jobs {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(input) = args.inputs.get(i) else {
+                        break;
+                    };
+                    handle_one(input);
+                });
+            }
+        });
     }
 
-    if had_error {
+    if had_error.load(Ordering::Relaxed) {
         ExitCode::from(1)
-    } else if target_missed {
+    } else if target_missed.load(Ordering::Relaxed) {
         ExitCode::from(2)
     } else {
         ExitCode::SUCCESS
