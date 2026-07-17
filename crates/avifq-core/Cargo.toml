@@ -1,0 +1,13 @@
+[package]
+name = "avifq-core"
+description = "AVIF変換パイプライン(品質探索・SSIMULACRA2計測・WebP比較)の共通ロジック"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "rayon"] }
+serde = { version = "1.0.228", features = ["derive"] }
+ssimulacra2 = "0.5.1"
+thiserror = "2.0.18"
+webp = "0.3.1"

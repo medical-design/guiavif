@@ -1,0 +1,28 @@
+[package]
+name = "avifq-gui"
+description = "AVIF変換GUI(ドラッグ&ドロップ、Windows/macOS対応)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "avifq-gui"
+path = "src/main.rs"
+
+[dependencies]
+avifq-core = { path = "../avifq-core" }
+eframe = { version = "0.35.0", default-features = false, features = [
+    "accesskit",
+    "default_fonts",
+    "glow",
+    "persistence",
+    "wayland",
+    "x11",
+] }
+# eframe を default-features = false にした分、winit のデフォルト機能を直接有効化する
+winit = "0.30.13"
+serde = { version = "1", features = ["derive"] }
+rfd = "0.17.2"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
