@@ -4,15 +4,10 @@
 # 同梱バイナリ(入手方法は THIRD_PARTY.md を参照)
 *.exe
 
-# 旧C++ビルド成果物
-/build/
-
 # 実行時生成物
-config.ini
 *.avif
 *.webp
 
 # OS
 Thumbs.db
 .DS_Store
-*.res
