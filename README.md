@@ -103,10 +103,3 @@ $ cargo build --release
 ## 外部ソフトウェアの出典・ライセンス
 
 [THIRD_PARTY.md](THIRD_PARTY.md) を参照してください。
-
-## 履歴
-
-初代は C++/Win32 で書かれた Windows 専用 GUI(`guiavif.exe`)で、SSIMULACRA2 計測(as2c)や
-WebP 生成(cwebp)も外部 exe に依存していました。v2.0 で Rust に書き直し、
-外部依存を avifenc / avifdec のみに削減、CLI と macOS 対応を追加しました。
-旧ソースは git 履歴(初回コミット)に残っています。
